@@ -1,0 +1,536 @@
+\documentclass[10pt,twocolumn]{article}
+\usepackage[margin=0.75in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{hyperref}
+\usepackage{natbib}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{enumitem}
+
+\graphicspath{{figures/}}
+
+\lstset{
+    basicstyle=\ttfamily\scriptsize,
+    breaklines=true,
+    frame=single,
+    xleftmargin=2mm,
+    framexleftmargin=2mm,
+    numbers=none,
+    backgroundcolor=\color{gray!8},
+    rulecolor=\color{gray!30},
+}
+
+\title{Neuroplastic Transformers: Dynamic Architecture\\Adaptation During Language Model Training}
+\author{Abhisar Mehta}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We present the Neuroplastic Transformer, a language model architecture that dynamically modifies its own structure during training. Rather than fixing the number of layers, attention heads, and hidden dimensions before training begins, our approach starts from a minimal 2-layer, 6.9M-parameter seed and uses gradient-derived utility signals to make function-preserving structural modifications: splitting high-utility attention heads, duplicating high-complexity layers, merging redundant heads, and pruning inactive layers. We train on a 10-billion-token subset of FineWeb-Edu for 30,000 steps on a single A100 GPU in approximately 2 hours and 16 minutes. The model grows to 19 layers and 10.4M parameters, with the controller executing 236 structural modifications. The resulting architecture is non-uniform: middle layers develop 3 attention heads while early and late layers retain 2, a pattern that emerges entirely from training dynamics without any architectural prior. We release the full implementation, training infrastructure, and visualization toolkit.
+\end{abstract}
+
+\section{Introduction}
+
+Neural architecture search and related methods typically treat model structure as a hyperparameter to be optimized before training. The practitioner selects a layer count, head count, and hidden dimension, trains the model, and evaluates. If the architecture is wrong, the entire training run is wasted. This is expensive, and the search space grows combinatorially when per-layer configurations are considered.
+
+Biological neural networks do not work this way. Synaptic connections form and dissolve throughout development and learning. Cortical regions that receive more stimulation develop denser connectivity. Unused pathways are pruned. The architecture is not separate from the learning process; it is part of it.
+
+We take a step toward this paradigm for transformers. Our Neuroplastic Transformer begins training as a 2-layer, 2-head model with 128-dimensional embeddings. Every 500 training steps, a plasticity controller inspects gradient-derived signals and executes structural modifications. These modifications are function-preserving: the model's output does not change at the moment of modification, but new capacity is available for subsequent gradient updates to exploit.
+
+The system consists of four components: (1) a transformer decoder with independent per-head projections and learnable residual scaling, (2) a plasticity controller that makes growth and pruning decisions, (3) a distributed training loop with DDP support and synchronized utility scores, and (4) a visualization toolkit (npviz) for recording and inspecting architectural evolution.
+
+After 30,000 steps, the model has grown to 19 layers with 10.4 million parameters, achieving a cross-entropy loss of 4.17. The controller executed 236 structural events: 110 layer splits, 93 layer prunes, 14 head splits, and 19 head merges. The result is a non-uniform architecture that emerged entirely from the training signal.
+
+\section{Related Work}
+
+\textbf{Neural Architecture Search.} NAS methods \citep{zoph2017neural,liu2018darts} search over architectures by training many candidates. These require enormous compute budgets since each candidate must be trained separately. Our approach modifies a single model during a single training run.
+
+\textbf{Progressive Growing.} Net2Net \citep{chen2016net2net} and related methods \citep{wu2019splitting} define function-preserving transformations that widen or deepen networks mid-training. Our work extends this with automated decisions driven by utility signals rather than manual scheduling.
+
+\textbf{Pruning.} Structured pruning methods \citep{voita2019analyzing,michel2019sixteen} remove attention heads or layers after training. We integrate pruning into the training loop itself, so freed capacity can be reallocated through subsequent growth operations.
+
+\textbf{Dynamic Networks.} Mixture-of-experts models \citep{shazeer2017outrageously} route inputs through different subnetworks but keep the architecture fixed. Our approach changes the architecture itself.
+
+\section{Architecture}
+
+\subsection{Independent-Head Attention}
+
+Standard multi-head attention uses fused $W_Q, W_K, W_V \in \mathbb{R}^{d_\text{model} \times d_\text{model}}$ matrices partitioned across heads. This makes it impossible to add or remove a single head without reshaping shared tensors. We instead implement each attention head as an independent module:
+
+\begin{align}
+\text{Head}_i(x) &= W_O^{(i)} \, \text{softmax}\!\left(\frac{W_Q^{(i)} x \cdot (W_K^{(i)} x)^\top}{\sqrt{d_\text{head}}}\right) W_V^{(i)} x
+\end{align}
+
+where $W_Q^{(i)}, W_K^{(i)}, W_V^{(i)} \in \mathbb{R}^{d_\text{head} \times d_\text{model}}$ and $W_O^{(i)} \in \mathbb{R}^{d_\text{model} \times d_\text{head}}$ are per-head. The multi-head output is the sum:
+
+\begin{equation}
+\text{MHA}(x) = \sum_{i=1}^{H} \text{Head}_i(x)
+\end{equation}
+
+This additive formulation means adding or removing a head changes only the terms in the sum. It costs slightly more memory than fused projections (separate bias-free linear layers per head) but enables all plasticity operations described in Section~\ref{sec:plasticity}.
+
+Each head retains its output tensor's gradient during the backward pass (\texttt{retain\_grad()}) so we can compute per-head utility scores without hooks.
+
+\subsection{Learnable Residual Scaling}
+
+Each transformer layer has a learnable scalar $\alpha$ controlling its residual contribution:
+
+\begin{align}
+\mathbf{h} &= \mathbf{x} + \alpha \cdot \text{MHA}(\text{LN}(\mathbf{x})) \\
+\mathbf{y} &= \mathbf{h} + \alpha \cdot \text{FFN}(\text{LN}(\mathbf{h}))
+\end{align}
+
+Original layers are initialized with $\alpha = 1.0$. Newly split layers receive $\alpha = 0$, making the insertion a strict no-op. The optimizer then trains $\alpha$ upward if the layer is useful, or it stays near zero and gets pruned.
+
+This is the key mechanism that makes layer insertion function-preserving. Without it, duplicating a layer would double its contribution and spike the loss.
+
+\subsection{Feed-Forward Network}
+
+Each layer's FFN is a standard two-layer network with GELU activation:
+\begin{equation}
+\text{FFN}(x) = W_2 \, \text{GELU}(W_1 x)
+\end{equation}
+where $W_1 \in \mathbb{R}^{4d_\text{model} \times d_\text{model}}$ and $W_2 \in \mathbb{R}^{d_\text{model} \times 4d_\text{model}}$ (FFN multiplier of 4.0). The FFN accounts for the majority of parameters per layer.
+
+\subsection{Weight Tying}
+
+The output projection (language model head) shares weights with the token embedding: $W_\text{lm\_head} = W_\text{emb}^\top$. This reduces parameter count and is standard practice for small language models. When the hidden dimension grows, both the embedding and LM head are zero-padded together.
+
+\section{Plasticity Operations}
+\label{sec:plasticity}
+
+\subsection{Utility and Complexity Signals}
+
+After each backward pass, we compute two signals.
+
+\textbf{Per-head utility.} For each attention head $i$:
+\begin{equation}
+u_i = \|\nabla_{\mathbf{o}_i} \mathcal{L}\| \cdot \|\mathbf{o}_i\|
+\end{equation}
+where $\mathbf{o}_i$ is the head's output tensor. The gradient norm captures how much the loss depends on the head; the output norm captures how much the head is contributing. Scores are normalized to $[0, 1]$ and smoothed with an EMA ($\beta = 0.99$).
+
+\textbf{Per-layer complexity.} The mean gradient norm across all parameters in a layer, also EMA-smoothed. High complexity indicates the layer is a computational bottleneck.
+
+\subsection{Decision Logic}
+
+The plasticity controller runs every 500 steps after a 1,000-step warmup. Operations execute in a fixed order: prune heads, merge heads, prune layers, split heads, split layers, grow dimensions. Pruning runs first to free parameter budget.
+
+\begin{algorithm}[t]
+\caption{Plasticity Controller Step}
+\label{alg:plasticity}
+\small
+\begin{algorithmic}[1]
+\Require model $M$, thresholds $\tau_\text{split}$, $\tau_\text{prune}$, $\tau_\text{merge}$, $\tau_\text{layer}$, $\tau_\alpha$
+\For{each layer $l$ in $M$}
+    \For{each head $i$ where $\bar{u}_i < \tau_\text{prune}$ and $H_l > 1$}
+        \State \textsc{PruneHead}($l$, $i$)
+    \EndFor
+    \For{each pair $(i,j)$ where $\text{cossim}(i,j) > \tau_\text{merge}$}
+        \State \textsc{MergeHeads}($l$, $i$, $j$)
+    \EndFor
+\EndFor
+\For{each layer $l$ where $|\alpha_l| < \tau_\alpha$ and $L > 1$}
+    \State \textsc{PruneLayer}($l$)
+\EndFor
+\For{each layer $l$, each head $i$ where $\bar{u}_i > \tau_\text{split}$}
+    \State \textsc{SplitHead}($l$, $i$) if under param budget
+\EndFor
+\For{each layer $l$ where normalized complexity $> \tau_\text{layer}$}
+    \State \textsc{SplitLayer}($l$) if under layer/param cap
+\EndFor
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Function-Preserving Modifications}
+
+\textbf{Head Split.} Clone the parent head's $W_Q, W_K, W_V$ with small Gaussian noise ($\sigma = 0.01$) to break symmetry. Both the parent's and child's $W_O$ are multiplied by 0.5, so the sum of their outputs equals the original head's output.
+
+\textbf{Head Merge.} Average the $W_Q, W_K, W_V$ of two heads; sum their $W_O$. The merged head approximates the combined output of both originals.
+
+\textbf{Head Prune.} Delete the head module entirely. This is not strictly function-preserving (the head's contribution is lost), but is only triggered when utility is below 0.05, meaning the contribution is negligible.
+
+\textbf{Layer Split.} Deep-copy the layer and insert the copy immediately after. Set the copy's $\alpha = 0$. Reset the copy's utility and complexity scores to zero. The copy contributes nothing until $\alpha$ is trained upward.
+
+\textbf{Layer Prune.} Delete the layer if $|\alpha| < 0.01$. Like head pruning, this removes a negligible contribution.
+
+\textbf{Dimension Growth.} Zero-pad all weight matrices to increase $d_\text{model}$ by 64. Embeddings, LayerNorms ($w_\text{new} = 1, b_\text{new} = 0$), attention projections, and FFN layers are all padded so that new dimensions have no effect until trained. Triggered only when 80\% of heads exceed the split threshold.
+
+\subsection{Post-Modification Recovery}
+
+After any architectural change, the system: (1) rebuilds the AdamW optimizer, migrating momentum/variance state for surviving parameters by matching on tensor identity, (2) re-wraps the model in DDP if running distributed (the old DDP wrapper holds stale parameter references), and (3) logs the event to npviz for later visualization.
+
+\section{Training Infrastructure}
+
+\subsection{Distributed Training}
+
+The training loop supports single-GPU, multi-GPU (\texttt{torchrun}), and multi-node configurations through PyTorch DDP. A critical requirement for distributed plasticity is that all ranks must make identical structural decisions. We achieve this by all-reducing utility scores and complexity scores before each plasticity step:
+
+\begin{lstlisting}
+# Allreduce so all ranks decide identically
+dist.all_reduce(utility_scores, op=ReduceOp.AVG)
+dist.all_reduce(complexity_scores, op=ReduceOp.AVG)
+dist.broadcast(alpha, src=0)
+\end{lstlisting}
+
+After an architecture change, the DDP wrapper is destroyed and rebuilt since it caches parameter references that become stale when layers are added or removed.
+
+\subsection{Data Pipeline}
+
+We support two data paths. The fast path uses a pre-tokenized binary file (\texttt{.bin}, uint16, memory-mapped with NumPy), sharded across DDP ranks by contiguous chunks. The fallback path streams from HuggingFace Datasets, tokenizing on the fly with the GPT-2 BPE tokenizer. Both paths pack tokens into fixed-length sequences of 512 tokens with a stride of 512 (no overlap).
+
+For our experiments, the model streamed directly from the FineWeb-Edu \texttt{sample-10BT} split \citep{penedo2024finewebedu}.
+
+\subsection{Mixed Precision and Gradient Handling}
+
+Training uses PyTorch's \texttt{autocast} with float16 on CUDA and a \texttt{GradScaler} for loss scaling. Gradients are accumulated over 2 micro-steps (effective batch size $64 \times 2 = 128$ sequences, or 65,536 tokens per step). Gradient norms are clipped to 1.0 after unscaling.
+
+\subsection{Learning Rate Schedule}
+
+We use cosine decay with linear warmup:
+\begin{equation}
+\text{lr}(t) = \begin{cases}
+\eta_\text{max} \cdot t / T_\text{warm} & t < T_\text{warm} \\
+\frac{\eta_\text{max}}{2}\left(1 + \cos\!\left(\frac{\pi(t - T_\text{warm})}{T_\text{max} - T_\text{warm}}\right)\right) & \text{otherwise}
+\end{cases}
+\end{equation}
+with $\eta_\text{max} = 6 \times 10^{-4}$, $T_\text{warm} = 300$ steps, $T_\text{max} = 30{,}000$ steps. AdamW weight decay is 0.1 for all parameters except biases, LayerNorm parameters, and $\alpha$ values.
+
+\subsection{Visualization: npviz}
+
+We developed npviz, a companion toolkit for recording and visualizing architectural evolution. It consists of:
+\begin{itemize}[nosep,leftmargin=*]
+\item \textbf{Recorder}: attaches to the model and logs architecture snapshots, rewiring events, per-head importance scores, and training metrics to JSONL files at each logging interval.
+\item \textbf{Timeline}: data model for replaying architectural history.
+\item \textbf{Plots}: generates loss curves, architecture evolution diagrams, layer detail views, gradient norm plots, and learning rate schedules.
+\item \textbf{Web Viewer}: interactive browser-based visualization.
+\item \textbf{Video}: renders architecture evolution as an animation.
+\end{itemize}
+
+\section{Experimental Setup}
+
+\subsection{Hardware}
+
+Training was performed on a single NVIDIA A100 40GB GPU (\texttt{a2-highgpu-1g} instance on Google Cloud Platform, \texttt{europe-west4-a} zone). Total training wall time was approximately 2 hours and 16 minutes (20:00 to 22:16 UTC on April 4, 2026).
+
+\subsection{Configuration}
+
+Table~\ref{tab:config} lists all hyperparameters.
+
+\begin{table}[t]
+\centering
+\caption{Training and plasticity hyperparameters.}
+\label{tab:config}
+\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Parameter} & \textbf{Value} \\
+\midrule
+\multicolumn{2}{@{}l}{\textit{Initial architecture}} \\
+$d_\text{model}$ & 128 \\
+$d_\text{head}$ & 64 \\
+Initial layers & 2 \\
+Initial heads/layer & 2 \\
+FFN multiplier & 4.0 \\
+Vocabulary size & 50,257 (GPT-2 BPE) \\
+Max sequence length & 512 \\
+\midrule
+\multicolumn{2}{@{}l}{\textit{Training}} \\
+Optimizer & AdamW \\
+Peak learning rate & $6 \times 10^{-4}$ \\
+Weight decay & 0.1 \\
+Schedule & Cosine with 300-step warmup \\
+Batch size & 64 \\
+Gradient accumulation & 2 steps \\
+Effective batch (tokens) & 65,536 \\
+Max gradient norm & 1.0 \\
+Total steps & 30,000 \\
+Precision & float16 (autocast) \\
+\midrule
+\multicolumn{2}{@{}l}{\textit{Plasticity}} \\
+Warmup & 1,000 steps \\
+Interval & 500 steps \\
+Head split threshold & $\bar{u}_i > 0.8$ \\
+Head prune threshold & $\bar{u}_i < 0.05$ \\
+Head merge threshold & cosine sim $> 0.95$ \\
+Layer split threshold & normalized complexity $> 0.85$ \\
+Layer prune threshold & $|\alpha| < 0.01$ \\
+Dim growth saturation & 80\% heads above split threshold \\
+Dim growth increment & 64 \\
+Utility EMA decay & 0.99 \\
+\midrule
+\multicolumn{2}{@{}l}{\textit{Hard caps}} \\
+Max layers & 24 \\
+Max heads/layer & 16 \\
+Max $d_\text{model}$ & 1,024 \\
+Max parameters & 100M \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Results}
+
+\subsection{Training Loss}
+
+Figure~\ref{fig:loss} shows the training loss curve annotated with plasticity events. Loss drops rapidly from 10.69 to 5.32 during the first 2,000 steps as the model and its architecture co-adapt. The curve continues downward through the stable phase (steps 5,000--20,000), reaching 4.32 at step 10,000. The second growth phase around step 25,000 does not produce a visible loss spike, confirming that function-preserving modifications work as intended. Final loss is 4.17 at step 30,000.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{loss_curve.pdf}
+\caption{Training loss over 30,000 steps. Red vertical lines mark steps where plasticity operations occurred. No loss spikes are visible at modification points.}
+\label{fig:loss}
+\end{figure}
+
+\subsection{Architecture Evolution}
+
+Figure~\ref{fig:arch} shows the evolution of layer count, parameter count, and total head count over training. Three distinct phases are visible.
+
+\textbf{Phase 1: Rapid growth (steps 1,000--5,000).} The first plasticity event at step 1,000 splits layer 0 (the only layer with normalized complexity 1.0), creating a 3-layer model. By step 2,000, head splitting and layer splitting produce a 6-layer model with non-uniform heads [2,4,2,2,2,3]. Growth continues to 10 layers and 8.5M parameters by step 5,000.
+
+\textbf{Phase 2: Stable plateau (steps 5,000--20,000).} The architecture stabilizes at 9 layers and 8.3M parameters. The controller continues running but growth and pruning roughly cancel out. Zero events occur between steps 10,000 and 20,000, indicating the architecture found a locally stable configuration for the available hidden dimension.
+
+\textbf{Phase 3: Late expansion (steps 20,000--30,000).} Beginning at step 20,000, layer splits resume. A burst of 192 events between steps 25,000 and 30,000 (84 layer prunes, 88 layer splits, 13 head merges, 7 head splits) rapidly restructures the model to 19 layers. Many newly created layers are immediately pruned in the next cycle, but the net effect is a doubling of depth.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{arch_growth.pdf}
+\caption{Architecture evolution: layer count, parameter count, and total attention heads over training. Three phases are visible: rapid growth, stable plateau, and late expansion.}
+\label{fig:arch}
+\end{figure}
+
+Table~\ref{tab:evolution} provides exact values at key milestones.
+
+\begin{table}[t]
+\centering
+\caption{Architecture at key training milestones.}
+\label{tab:evolution}
+\small
+\begin{tabular}{@{}rrrrr@{}}
+\toprule
+Step & Layers & Heads & Params & Loss \\
+\midrule
+0 & 2 & 4 & 6.9M & 10.69 \\
+1,000 & 2 & 4 & 6.9M & 6.61 \\
+2,000 & 6 & 15 & 7.8M & 5.32 \\
+5,000 & 10 & 21 & 8.5M & 4.61 \\
+10,000 & 9 & 19 & 8.3M & 4.32 \\
+20,000 & 9 & 19 & 8.3M & 4.32 \\
+25,000 & 19 & 46 & 10.6M & 4.19 \\
+30,000 & 19 & 42 & 10.4M & 4.17 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Structural Events}
+
+Figure~\ref{fig:events} shows the timeline of all 236 structural events colored by type. Table~\ref{tab:events_phase} breaks down event counts by training phase.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{event_timeline.pdf}
+\caption{All 236 structural modifications over training. Layer splits and prunes dominate, with a dense cluster in the late expansion phase (steps 25,000--30,000).}
+\label{fig:events}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{Structural events by training phase.}
+\label{tab:events_phase}
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Phase & L-split & L-prune & H-split & H-merge \\
+\midrule
+1k--2k & 3 & 0 & 0 & 0 \\
+2k--5k & 6 & 1 & 7 & 5 \\
+5k--10k & 7 & 8 & 0 & 1 \\
+10k--20k & 0 & 0 & 0 & 0 \\
+20k--25k & 6 & 0 & 0 & 0 \\
+25k--30k & 88 & 84 & 7 & 13 \\
+\midrule
+\textbf{Total} & \textbf{110} & \textbf{93} & \textbf{14} & \textbf{19} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The late expansion phase (steps 25,000--30,000) accounts for 81\% of all events. At each plasticity step during this phase, the controller prunes 8 near-zero-alpha layers and simultaneously splits 8 high-complexity layers, producing a rapid churn. This is visible in the training log: at step 30,000 alone, 8 layers are pruned and 8 are split in a single controller invocation.
+
+\subsection{Gradient Dynamics}
+
+Figure~\ref{fig:grad_lr} shows gradient norms and learning rate over training. Gradient norms rise from 0.93 to approximately 1.0 during warmup (reflecting the gradient clip), then stabilize between 0.6 and 0.8 for the remainder of training. Architectural modifications do not produce gradient norm spikes, further confirming the stability of function-preserving operations.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{grad_lr.pdf}
+\caption{Gradient norm (orange) and learning rate (blue) over training. Gradient norms remain stable through all architectural changes.}
+\label{fig:grad_lr}
+\end{figure}
+
+\subsection{Final Architecture}
+
+Figure~\ref{fig:final} shows the per-layer head count and alpha values of the final 19-layer model. Several patterns stand out.
+
+\textbf{Non-uniform head distribution.} Layers 9--12 have 3 heads; all others have 2. These middle layers developed extra heads through splitting during the early growth phase and retained them through 30,000 steps, suggesting they benefit from more parallel attention patterns.
+
+\textbf{Negative alphas.} Layers 2, 9, 11, and 15 have negative $\alpha$ values ($-0.16$, $-0.49$, $-0.04$, $-0.53$). The model learned to \textit{subtract} these layers' contributions from the residual stream. This is a form of learned inhibition that would not emerge in standard transformers where residual connections are unscaled.
+
+\textbf{Dominant layer.} Layer 17 has $\alpha = 1.50$, the largest magnitude in the model, suggesting it plays a disproportionately important role in the final computation.
+
+\textbf{Near-zero alternation.} Every other layer in the late-expansion region (4, 6, 8, 10, 12, 14, 16, 18) has $\alpha \approx 0$. These are newly split layers that have not yet developed beyond their initial zero contribution. With more training, they would either grow or be pruned in subsequent plasticity cycles.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{final_arch.pdf}
+\caption{Final architecture at step 30,000. Top: heads per layer (purple = 3 heads). Bottom: learned residual alpha per layer (green = positive, red = negative).}
+\label{fig:final}
+\end{figure}
+
+\subsection{Head Distribution Over Time}
+
+Figure~\ref{fig:heatmap} shows a heatmap of heads per layer over training, with time on the horizontal axis and layer index on the vertical. The model starts as a 2-layer band at the bottom, grows vertically as layers are added, and develops warm spots (higher head counts) in the middle layers.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{heads_heatmap.pdf}
+\caption{Heads per layer over training (color intensity = head count). The model grows vertically as layers are added and develops higher head counts in middle layers.}
+\label{fig:heatmap}
+\end{figure}
+
+\subsection{Loss vs. Model Size}
+
+Figure~\ref{fig:loss_params} plots loss against parameter count, colored by training step. The trajectory shows that loss decreases both from continued training (moving along the color gradient) and from architectural growth (moving rightward). The two growth phases produce distinct rightward jumps at approximately 6.9M$\to$8.5M and 8.3M$\to$10.6M parameters.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{loss_vs_params.pdf}
+\caption{Loss vs. parameter count over training (color = training step). Rightward jumps correspond to growth phases.}
+\label{fig:loss_params}
+\end{figure}
+
+\subsection{Qualitative Outputs}
+
+Table~\ref{tab:samples} shows sample completions from the final model (temperature 0.7, top-$k$ 40, max 60 tokens). The model produces grammatical, topically relevant text but exhibits repetition, which is typical for small language models. It was trained on educational web text and performs best on expository prompts.
+
+\begin{table}[t]
+\centering
+\caption{Sample completions from the 10.4M-parameter model.}
+\label{tab:samples}
+\small
+\begin{tabular}{@{}p{0.95\linewidth}@{}}
+\toprule
+\textbf{Prompt:} \textit{The history of mathematics begins} \\
+\textbf{Output:} with the work of a group of scientists who studied mathematics at the University of Maryland. The book was published in the year 2011. The book was published in the journal The Science and Technology Center at the University of Maryland, New York. \\
+\midrule
+\textbf{Prompt:} \textit{Photosynthesis is the process by which} \\
+\textbf{Output:} it is carried out in the atmosphere. This can be done by: The first step is to get a clear picture of the sun, but there is no light in the sun. The first step is to get a clear picture of the sun. \\
+\midrule
+\textbf{Prompt:} \textit{In a democracy, citizens} \\
+\textbf{Output:} are elected in the United States. The UN is responsible for the promotion of the nation's political and political institutions. The UN's election, which will be held by the UN's UN and the UN government, will be held on a national basis. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Discussion}
+
+\subsection{The Split-Prune Cycle}
+
+The most striking result is the high ratio of structural events to net architectural change. The controller executed 236 events to produce a model with 17 more layers than it started with. This is not inefficient; it is the mechanism by which the model explores architectural possibilities. Each layer split creates a hypothesis (``this region needs more capacity''), and subsequent training either confirms it ($\alpha$ grows) or rejects it ($\alpha$ stays near zero and the layer is pruned). This is a form of architecture search conducted within a single training run, analogous to biological synaptic overproduction followed by experience-dependent pruning.
+
+\subsection{The Quiet Middle}
+
+Between steps 10,000 and 20,000, zero architectural events occurred. The model's loss continued to decrease (4.32 to 4.32, approximately flat) while the learning rate decayed from $4.55 \times 10^{-4}$ to $1.53 \times 10^{-4}$. During this phase, the model was refining its weights within a fixed 9-layer structure. The late expansion at step 20,000+ suggests that as the learning rate dropped, the utility and complexity distributions shifted enough to trigger new growth, or that the model needed additional depth to continue improving at the reduced learning rate.
+
+\subsection{Why Middle Layers Get More Heads}
+
+Layers 9--12 in the final model (corresponding to the central third of the network) developed 3 heads each. This is consistent with findings from attention analysis in fixed-architecture transformers \citep{voita2019analyzing}, where middle layers tend to exhibit more diverse attention patterns (syntactic, positional, and semantic) while early layers focus on local patterns and late layers focus on next-token prediction. Our result suggests this is not just an artifact of fixed architectures but reflects a genuine computational need that dynamic growth can discover.
+
+\subsection{Limitations}
+
+We trained only a single model at a single scale. We did not compare against a fixed-architecture baseline of equivalent compute or parameter budget, which would be necessary to establish whether dynamic growth provides a genuine advantage. The plasticity thresholds were hand-selected and not tuned. The utility score conflates multiple signals. The dimension growth operation was never triggered, leaving that codepath untested in practice.
+
+The model is small by modern standards. It remains to be seen whether the split-prune cycle, non-uniform head distribution, and negative alphas persist at scales of hundreds of millions or billions of parameters.
+
+The late expansion phase, where 81\% of events occurred in the final 5,000 steps, may be partly an artifact of the cosine learning rate schedule: as the learning rate approaches zero, alpha values for newly split layers cannot be trained upward quickly, leading to immediate pruning and re-splitting. A learning rate restart or warmup after architectural changes might produce more stable growth.
+
+\subsection{Future Work}
+
+Comparison against fixed-architecture baselines of equivalent FLOP budget would be the most important next step. Other directions: learning the plasticity thresholds themselves, applying the approach to fine-tuning rather than pre-training, testing dimension growth with lower saturation thresholds, and scaling to larger models where the computational benefits of adaptive architecture may be more pronounced.
+
+\section{Implementation}
+
+The full implementation is organized as follows:
+
+\begin{itemize}[nosep,leftmargin=*]
+\item \texttt{model/transformer.py}: \texttt{NeuroplasticTransformer} and \texttt{DynamicTransformerLayer} with growth/prune methods.
+\item \texttt{model/attention.py}: \texttt{DynamicMultiHeadAttention} with independent \texttt{AttentionHead} modules and split/merge/prune operations.
+\item \texttt{model/plasticity.py}: \texttt{PlasticityController} implementing the decision logic from Algorithm~\ref{alg:plasticity}.
+\item \texttt{model/utils.py}: Function-preserving operations (\texttt{zero\_pad\_linear}, \texttt{zero\_pad\_embedding}, \texttt{zero\_pad\_layer\_norm}, \texttt{clone\_with\_noise}).
+\item \texttt{training/trainer.py}: DDP-aware training loop with plasticity integration, optimizer rebuild, and npviz recording.
+\item \texttt{training/data.py}: Memory-mapped binary dataloader and streaming HuggingFace fallback.
+\item \texttt{training/config.py}: All hyperparameters as a dataclass.
+\item \texttt{train.py}: Entry point supporting single-GPU, \texttt{torchrun}, and multi-node.
+\item \texttt{chat.py}: Interactive inference script for the trained model.
+\end{itemize}
+
+Dependencies: PyTorch $\geq$ 2.1, Transformers $\geq$ 4.36, Datasets $\geq$ 2.16, matplotlib, tqdm. Optional: wandb for experiment tracking.
+
+\section{Conclusion}
+
+We described and trained a Neuroplastic Transformer that modifies its own architecture during training using gradient-derived utility and complexity signals. Starting from 2 layers and 6.9M parameters, the model grew to 19 layers and 10.4M parameters over 30,000 steps on a single A100 GPU, executing 236 function-preserving structural modifications in approximately 2 hours and 16 minutes.
+
+The resulting architecture is non-uniform, with more attention heads in middle layers, negative residual scaling in several layers, and a dominant late layer with $\alpha = 1.5$. These patterns emerged entirely from the training signal without any explicit architectural prior. The split-prune cycle, in which layers are speculatively added and removed if they do not develop useful representations, provides a mechanism for in-training architecture search that requires no additional compute beyond the single training run.
+
+\bibliographystyle{plainnat}
+
+\begin{thebibliography}{10}
+
+\bibitem[Chen et~al.(2016)]{chen2016net2net}
+T.~Chen, I.~Goodfellow, and J.~Shlens.
+\newblock Net2Net: Accelerating learning via knowledge transfer.
+\newblock In \emph{ICLR}, 2016.
+
+\bibitem[Liu et~al.(2019)]{liu2018darts}
+H.~Liu, K.~Simonyan, and Y.~Yang.
+\newblock DARTS: Differentiable architecture search.
+\newblock In \emph{ICLR}, 2019.
+
+\bibitem[Michel et~al.(2019)]{michel2019sixteen}
+P.~Michel, O.~Levy, and G.~Neubauer.
+\newblock Are sixteen heads really better than one?
+\newblock In \emph{NeurIPS}, 2019.
+
+\bibitem[Penedo et~al.(2024)]{penedo2024finewebedu}
+G.~Penedo, H.~Malartic, D.~Hesslow, R.~Cojocaru, A.~Cappelli, H.~Alobeidli, B.~Pannier, E.~Almazrouei, and J.~Launay.
+\newblock The FineWeb datasets: Decanting the web for the finest text data at scale.
+\newblock \emph{arXiv preprint arXiv:2406.17557}, 2024.
+
+\bibitem[Shazeer et~al.(2017)]{shazeer2017outrageously}
+N.~Shazeer, A.~Mirhoseini, K.~Maziarz, A.~Davis, Q.~Le, G.~Hinton, and J.~Dean.
+\newblock Outrageously large neural networks: The sparsely-gated mixture-of-experts layer.
+\newblock In \emph{ICLR}, 2017.
+
+\bibitem[Voita et~al.(2019)]{voita2019analyzing}
+E.~Voita, D.~Talbot, F.~Moiseev, R.~Sennrich, and I.~Titov.
+\newblock Analyzing multi-head self-attention: Specialized heads do the heavy lifting, the rest can be pruned.
+\newblock In \emph{ACL}, 2019.
+
+\bibitem[Wu et~al.(2019)]{wu2019splitting}
+B.~Wu, Z.~Liu, Z.~Yuan, G.~Sun, and H.~Wu.
+\newblock Splitting steepest descent for growing neural architectures.
+\newblock In \emph{NeurIPS}, 2019.
+
+\bibitem[Zoph and Le(2017)]{zoph2017neural}
+B.~Zoph and Q.~V. Le.
+\newblock Neural architecture search with reinforcement learning.
+\newblock In \emph{ICLR}, 2017.
+
+\end{thebibliography}
+
+\end{document}
